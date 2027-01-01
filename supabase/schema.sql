@@ -225,3 +225,40 @@ begin
 end $$;
 revoke all on function public.password_checked(), public.verify_session() from public, anon;
 grant execute on function public.password_checked(), public.verify_session() to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Signup email check (Before User Created auth hook).
+-- The page checks emails too, but anyone can call Supabase directly, so this
+-- is the check that actually holds. After running this file, turn it on:
+-- Dashboard > Authentication > Hooks > Before User Created > Postgres >
+-- schema public, function hook_validate_signup_email.
+-- Keep the blocked-domain list in sync with BLOCKED_DOMAINS in auth.js.
+create or replace function public.hook_validate_signup_email(event jsonb) returns jsonb
+language plpgsql stable set search_path = '' as $$
+declare
+  email  text := lower(trim(coalesce(event -> 'user' ->> 'email', '')));
+  local  text := split_part(email, '@', 1);
+  domain text := split_part(email, '@', 2);
+  bad    text := null;
+begin
+  if email = '' then
+    return '{}'::jsonb;  -- not an email signup
+  end if;
+  if length(email) > 254 or length(local) > 64
+     or email !~ '^[a-z0-9!#$%&''*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&''*+/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' then
+    bad := 'Enter a valid email address, like name@gmail.com.';
+  elsif domain ~ '(^|\.)(example|test|invalid|localhost|local)$'
+     or domain in ('example.com', 'example.net', 'example.org', 'test.com', 'email.com', 'domain.com',
+                   'mailinator.com', 'guerrillamail.com', 'guerrillamail.net', 'sharklasers.com', 'grr.la',
+                   '10minutemail.com', 'tempmail.com', 'temp-mail.org', 'yopmail.com', 'trashmail.com',
+                   'getnada.com', 'dispostable.com', 'maildrop.cc', 'throwawaymail.com', 'fakeinbox.com',
+                   'mailnesia.com', 'emailondeck.com', 'mintemail.com', 'spamgourmet.com', 'tempail.com') then
+    bad := 'That email address can''t receive mail. Use your real email address.';
+  end if;
+  if bad is not null then
+    return jsonb_build_object('error', jsonb_build_object('http_code', 400, 'message', bad));
+  end if;
+  return '{}'::jsonb;
+end $$;
+grant execute on function public.hook_validate_signup_email(jsonb) to supabase_auth_admin;
+revoke execute on function public.hook_validate_signup_email(jsonb) from public, anon, authenticated;

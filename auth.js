@@ -28,6 +28,56 @@
     m.textContent = text || "";
     m.className = "msg" + (isErr ? " err" : "");
   }
+  // Signup email check. The server repeats the format and blocked-domain part
+  // (hook_validate_signup_email in supabase/schema.sql); keep the lists in sync.
+  const EMAIL_RE = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+  const RESERVED_TLD = /(^|\.)(example|test|invalid|localhost|local)$/;
+  const BLOCKED_DOMAINS = new Set(["example.com", "example.net", "example.org", "test.com", "email.com", "domain.com",
+    "mailinator.com", "guerrillamail.com", "guerrillamail.net", "sharklasers.com", "grr.la",
+    "10minutemail.com", "tempmail.com", "temp-mail.org", "yopmail.com", "trashmail.com",
+    "getnada.com", "dispostable.com", "maildrop.cc", "throwawaymail.com", "fakeinbox.com",
+    "mailnesia.com", "emailondeck.com", "mintemail.com", "spamgourmet.com", "tempail.com"]);
+  const TYPOS = { "gmial.com": "gmail.com", "gmal.com": "gmail.com", "gmai.com": "gmail.com", "gamil.com": "gmail.com",
+    "gnail.com": "gmail.com", "gmail.co": "gmail.com", "gmail.con": "gmail.com", "gmaill.com": "gmail.com",
+    "hotmial.com": "hotmail.com", "hotmai.com": "hotmail.com", "hotmail.co": "hotmail.com",
+    "yaho.com": "yahoo.com", "yahooo.com": "yahoo.com", "yahoo.co": "yahoo.com",
+    "outlok.com": "outlook.com", "outloo.com": "outlook.com", "outlook.co": "outlook.com",
+    "icloud.co": "icloud.com", "iclod.com": "icloud.com" };
+  const BAD_INBOX = "That email address can't receive mail. Use your real email address.";
+
+  // Ask public DNS whether the domain can take mail. Only the part after @ is
+  // sent. If DNS can't be reached, let the signup through (the confirmation
+  // email still has to be opened before the account works).
+  async function domainTakesMail(domain) {
+    const ask = async type => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const r = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(domain)}&type=${type}`,
+          { headers: { accept: "application/dns-json" }, signal: ctrl.signal });
+        return r.ok ? await r.json() : null;
+      } finally { clearTimeout(t); }
+    };
+    try {
+      const mx = await ask("MX");
+      if (!mx) return true;
+      if (mx.Status === 3) return false;  // domain doesn't exist
+      const recs = (mx.Answer || []).filter(a => a.type === 15).map(a => String(a.data).trim());
+      if (recs.length) return !recs.every(d => /^0\s+\.?$/.test(d));  // "0 ." = domain says it takes no mail
+      const a = await ask("A");  // no MX: mail falls back to the domain's own address
+      return !a || (a.Answer || []).some(r => r.type === 1);
+    } catch { return true; }
+  }
+
+  async function emailProblem(email) {
+    if (!email) return "Enter your email address.";
+    const [local, domain] = email.split("@");
+    if (email.length > 254 || (local || "").length > 64 || !EMAIL_RE.test(email)) return "Enter a valid email address, like name@gmail.com.";
+    if (TYPOS[domain]) return `Did you mean ${local}@${TYPOS[domain]}? Fix the email and try again.`;
+    if (RESERVED_TLD.test(domain) || BLOCKED_DOMAINS.has(domain)) return BAD_INBOX;
+    if (!(await domainTakesMail(domain))) return `We couldn't find a mail server for ${domain}. Check the spelling of your email.`;
+    return "";
+  }
   function busy(form, on) { form.querySelectorAll("button, input").forEach(el => { el.disabled = on; }); }
   function friendly(err) {
     const t = (err && (err.message || err.error_description)) || String(err);
@@ -131,6 +181,16 @@
     if (password.length < 8) { setMsg("Use a password with at least 8 characters.", true); return; }
     if (password !== $("suPassword2").value) { setMsg("The two passwords don't match.", true); return; }
     busy(form, true);
+    setMsg("Checking your email…");
+    const problem = await emailProblem(email);
+    if (problem) {
+      busy(form, false);
+      $("suEmail").setAttribute("aria-invalid", "true");
+      $("suEmail").focus();
+      setMsg(problem, true);
+      return;
+    }
+    $("suEmail").removeAttribute("aria-invalid");
     setMsg("Creating your account…");
     try {
       const { error } = await client.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
